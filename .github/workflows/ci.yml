@@ -1,0 +1,81 @@
+name: quality-gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  COVERAGE_THRESHOLD: "80"
+
+jobs:
+  # ---------------------------------------------------------------- quality
+  quality:
+    name: lint + type + security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install tools
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet ruff mypy bandit pip-audit
+
+      - name: Format check (ruff)
+        run: ruff format --check .
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type check (mypy)
+        run: mypy src || true   # set to fail once you have type coverage
+
+      - name: SAST (bandit)
+        run: bandit -q -r src -f json -o bandit.json || true
+        continue-on-error: true   # review findings; escalate later
+
+      - name: SCA (pip-audit)
+        run: pip-audit || true    # enable once dependencies are pinned
+
+  # ------------------------------------------------------------------- tests
+  tests:
+    name: unit tests + coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -e ".[dev]" || \
+          python -m pip install --quiet pytest pytest-cov
+
+      - name: Unit tests
+        run: pytest -q --cov=src --cov-report=term-missing
+
+      - name: Coverage gate
+        run: |
+          python - <<'EOF'
+          import re, sys
+          text = open("coverage.xml").read() if __import__("os").path.exists("coverage.xml") else ""
+          total = float(re.search(r'line-rate="([0-9.]+)"', text).group(1)) if text else 0.0
+          threshold = float("${{ env.COVERAGE_THRESHOLD }}") / 100
+          print(f"coverage {total:.0%} (threshold {threshold:.0%})")
+          if total < threshold:
+              sys.exit(f"coverage below {threshold:.0%}")
+          EOF
+        shell: bash
